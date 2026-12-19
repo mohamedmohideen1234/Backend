@@ -1,11 +1,32 @@
-
-const express = require('express');
+ const express = require('express');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// ─────────────────────────────
+// Telegram Configuration (from Environment Secrets)
+// ─────────────────────────────
+const TELEGRAM_BOT_TOKEN = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+const ENV_PARTICIPANT_IDS = String(
+  process.env.TELEGRAM_CHAT_IDS ||
+  process.env.TELEGRAM_PARTICIPANT_IDS ||
+  process.env.TELEGRAM_CHAT_ID ||
+  ''
+)
+  .split(',')
+  .map((id) => id.trim())
+  .filter(Boolean);
+
+// Unique IDs parsed from environment secrets
+const FALLBACK_CHAT_IDS = [...new Set(ENV_PARTICIPANT_IDS)];
+
+// In-RAM store for participants who started the bot: Map<chatId, { id, name, username, startedAt, source }>
+const telegramParticipants = new Map();
+let telegramUpdateOffset = 0;
+let telegramPollingActive = false;
 
 const DATA_DIR = path.join(__dirname, 'data');
 const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
@@ -68,15 +89,292 @@ function addLog(level, action, message, meta = null) {
 ensureStorage();
 
 // ─────────────────────────────
+// Telegram Bot Helpers
+// ─────────────────────────────
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function getEffectiveParticipants() {
+  if (telegramParticipants.size > 0) {
+    return {
+      source: 'ram',
+      participants: Array.from(telegramParticipants.values())
+    };
+  }
+
+  if (FALLBACK_CHAT_IDS.length > 0) {
+    return {
+      source: 'env',
+      participants: FALLBACK_CHAT_IDS.map((id) => ({
+        id,
+        name: 'Environment Secret',
+        username: '',
+        startedAt: null,
+        source: 'env'
+      }))
+    };
+  }
+
+  return {
+    source: 'none',
+    participants: []
+  };
+}
+
+async function telegramApi(method, payload = null) {
+  if (!TELEGRAM_BOT_TOKEN) {
+    throw new Error('TELEGRAM_BOT_TOKEN is not configured.');
+  }
+  const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`;
+  const options = payload
+    ? {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    : { method: 'GET' };
+
+  const res = await fetch(url, options);
+  const data = await res.json();
+  if (!data.ok) {
+    throw new Error(data.description || `Telegram API error on ${method}`);
+  }
+  return data.result;
+}
+
+async function sendTelegramMessage(chatId, htmlText) {
+  return telegramApi('sendMessage', {
+    chat_id: chatId,
+    text: htmlText,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true
+  });
+}
+
+function formatOrderTelegramMessage(order) {
+  const itemsText = (order.items || [])
+    .map(
+      (i) =>
+        `• ${escapeHtml(i.name)} × ${Number(i.qty) || 1} — ₹${(
+          (Number(i.price) || 0) * (Number(i.qty) || 1)
+        ).toLocaleString('en-IN')}`
+    )
+    .join('\n');
+
+  const timeText = new Date(order.createdAt).toLocaleString('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'Asia/Kolkata'
+  });
+
+  return [
+    `<b>🛒 New Sale — EC print</b>`,
+    ``,
+    `<b>Order ID:</b> #${escapeHtml(order.orderId)}`,
+    `<b>Status:</b> ${escapeHtml(order.status)}`,
+    `<b>Payment:</b> ${escapeHtml(order.paymentMethod)}`,
+    `<b>Total:</b> ₹${Number(order.total || 0).toLocaleString('en-IN')}`,
+    ``,
+    `<b>Customer:</b> ${escapeHtml(order.customer?.name)}`,
+    `<b>Phone:</b> ${escapeHtml(order.customer?.phone)}`,
+    `<b>Address:</b> ${escapeHtml(order.customer?.address)}`,
+    ``,
+    `<b>Items:</b>`,
+    itemsText,
+    ``,
+    `<b>Time:</b> ${escapeHtml(timeText)}`
+  ].join('\n');
+}
+
+async function notifyAllParticipantsOfOrder(order) {
+  if (!TELEGRAM_BOT_TOKEN) {
+    addLog(
+      'WARN',
+      'TELEGRAM_SKIPPED',
+      `Skipped Telegram alert for #${order.orderId}: TELEGRAM_BOT_TOKEN is not set.`
+    );
+    return;
+  }
+
+  const { source, participants } = getEffectiveParticipants();
+  if (participants.length === 0) {
+    addLog(
+      'WARN',
+      'TELEGRAM_NO_RECIPIENTS',
+      `Skipped Telegram alert for #${order.orderId}: no participants in RAM and no TELEGRAM_CHAT_IDS secret set.`
+    );
+    return;
+  }
+
+  const message = formatOrderTelegramMessage(order);
+  const results = await Promise.allSettled(
+    participants.map((p) => sendTelegramMessage(p.id, message))
+  );
+
+  let sentCount = 0;
+  let failedCount = 0;
+  results.forEach((result, idx) => {
+    if (result.status === 'fulfilled') {
+      sentCount += 1;
+    } else {
+      failedCount += 1;
+      addLog(
+        'ERROR',
+        'TELEGRAM_SEND_FAILED',
+        `Failed to send #${order.orderId} to chat ID ${participants[idx].id}: ${result.reason?.message || result.reason}`
+      );
+    }
+  });
+
+  addLog(
+    failedCount === 0 ? 'INFO' : 'WARN',
+    'TELEGRAM_ORDER_SENT',
+    `Order #${order.orderId} alert sent to ${sentCount}/${participants.length} recipient(s) (source: ${source}).`
+  );
+}
+
+function registerParticipantFromMessage(msg) {
+  if (!msg || !msg.chat || msg.chat.id === undefined || msg.chat.id === null) return;
+  const id = String(msg.chat.id);
+  const fullName =
+    [msg.chat.first_name, msg.chat.last_name].filter(Boolean).join(' ').trim() ||
+    msg.chat.title ||
+    'Telegram User';
+  const username = msg.chat.username ? `@${msg.chat.username}` : '';
+  const isNew = !telegramParticipants.has(id);
+
+  telegramParticipants.set(id, {
+    id,
+    name: fullName,
+    username,
+    startedAt: telegramParticipants.get(id)?.startedAt || new Date().toISOString(),
+    source: 'bot'
+  });
+
+  if (isNew) {
+    addLog(
+      'INFO',
+      'TELEGRAM_PARTICIPANT_JOINED',
+      `Participant ${fullName}${username ? ` (${username})` : ''} [${id}] started the bot and was saved in RAM.`
+    );
+  }
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function pollTelegramUpdates() {
+  if (!TELEGRAM_BOT_TOKEN) {
+    addLog('WARN', 'TELEGRAM_DISABLED', 'TELEGRAM_BOT_TOKEN not found in environment secrets. Bot polling disabled.');
+    return;
+  }
+
+  telegramPollingActive = true;
+  addLog(
+    'INFO',
+    'TELEGRAM_POLLING_STARTED',
+    `Telegram bot polling started. Fallback env IDs configured: ${FALLBACK_CHAT_IDS.length}.`
+  );
+
+  while (telegramPollingActive) {
+    try {
+      const updates = await telegramApi('getUpdates', {
+        offset: telegramUpdateOffset,
+        timeout: 25,
+        allowed_updates: ['message']
+      });
+
+      if (Array.isArray(updates)) {
+        for (const update of updates) {
+          telegramUpdateOffset = Math.max(telegramUpdateOffset, update.update_id + 1);
+          const msg = update.message;
+          if (!msg || !msg.text) continue;
+
+          const text = msg.text.trim();
+          if (/^\/start(@\w+)?(\s|$)/i.test(text)) {
+            registerParticipantFromMessage(msg);
+            const chatId = String(msg.chat.id);
+            try {
+              await sendTelegramMessage(
+                chatId,
+                `<b>✅ Connected to EC print Alerts</b>\n\nYour chat ID <code>${escapeHtml(chatId)}</code> has been saved. You will now receive a message for every new sale.`
+              );
+            } catch (err) {
+              addLog('WARN', 'TELEGRAM_WELCOME_FAILED', `Could not reply to /start for ${chatId}: ${err.message}`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      addLog('ERROR', 'TELEGRAM_POLL_ERROR', `Telegram polling error: ${err.message}`);
+      await delay(5000);
+    }
+  }
+}
+
+// ─────────────────────────────
 // API Endpoints
 // ─────────────────────────────
 
 app.get('/api/health', (req, res) => {
+  const { source, participants } = getEffectiveParticipants();
   res.json({
     ok: true,
     service: 'EC print Order Backend',
-    timestamp: new Date().toISOString()
+    timestamp: new Date().toISOString(),
+    telegram: {
+      configured: Boolean(TELEGRAM_BOT_TOKEN),
+      polling: telegramPollingActive,
+      source,
+      recipientCount: participants.length
+    }
   });
+});
+
+app.get('/api/telegram/participants', (req, res) => {
+  const { source, participants } = getEffectiveParticipants();
+  res.json({
+    configured: Boolean(TELEGRAM_BOT_TOKEN),
+    polling: telegramPollingActive,
+    source,
+    ramCount: telegramParticipants.size,
+    envFallbackCount: FALLBACK_CHAT_IDS.length,
+    participants
+  });
+});
+
+app.post('/api/telegram/test', async (req, res) => {
+  if (!TELEGRAM_BOT_TOKEN) {
+    return res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN is not set in environment secrets.' });
+  }
+  const { source, participants } = getEffectiveParticipants();
+  if (participants.length === 0) {
+    return res.status(400).json({
+      error: 'No participants found in RAM or environment secrets (TELEGRAM_CHAT_IDS).'
+    });
+  }
+
+  const testMsg = `<b>🔔 EC print Test Alert</b>\nTelegram notifications are connected and working!\n<b>Source:</b> ${escapeHtml(source)}`;
+  const results = await Promise.allSettled(
+    participants.map((p) => sendTelegramMessage(p.id, testMsg))
+  );
+
+  const sent = results.filter((r) => r.status === 'fulfilled').length;
+  const failed = results.length - sent;
+
+  addLog(
+    failed === 0 ? 'INFO' : 'WARN',
+    'TELEGRAM_TEST_SENT',
+    `Test alert sent to ${sent}/${participants.length} recipient(s) (source: ${source}).`
+  );
+
+  res.json({ ok: failed === 0, sent, failed, source });
 });
 
 app.get('/api/orders', (req, res) => {
@@ -137,6 +435,11 @@ app.post('/api/orders', (req, res) => {
     `Order #${newOrder.orderId} placed by ${name} (${phone}) for ₹${finalTotal.toLocaleString('en-IN')}.`,
     { orderId: newOrder.orderId, itemCount: normalizedItems.reduce((s, i) => s + i.qty, 0), paymentMethod: pay }
   );
+
+  // Send Telegram alert asynchronously without blocking checkout response
+  notifyAllParticipantsOfOrder(newOrder).catch((err) => {
+    addLog('ERROR', 'TELEGRAM_UNEXPECTED_ERROR', `Failed to dispatch order alert #${newOrder.orderId}: ${err.message}`);
+  });
 
   return res.status(201).json({ ok: true, order: newOrder });
 });
@@ -293,7 +596,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
       flex-wrap: wrap;
     }
     .panel-head h2 { font-size: 1.02rem; font-weight: 800; color: #ddd6fe; }
-    .filters { display: flex; gap: 8px; flex-wrap: wrap; }
+    .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     input, select {
       background: var(--bg);
       border: 1px solid var(--border);
@@ -326,6 +629,8 @@ const ADMIN_HTML = `<!DOCTYPE html>
     .INFO { background: rgba(34, 197, 94, 0.16); color: #86efac; }
     .WARN { background: rgba(245, 158, 11, 0.16); color: #fcd34d; }
     .ERROR { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .RAM { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .ENV { background: rgba(59, 130, 246, 0.2); color: #93c5fd; }
     .log-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto; }
     .log-row {
       background: var(--bg);
@@ -348,6 +653,53 @@ const ADMIN_HTML = `<!DOCTYPE html>
       font-size: 0.74rem;
       cursor: pointer;
     }
+    .tg-status {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 12px;
+      font-size: 0.82rem;
+    }
+    .tg-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 10px;
+    }
+    .tg-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .tg-id-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.82rem;
+      color: #e9d5ff;
+    }
+    .copy-btn {
+      background: rgba(196, 181, 253, 0.14);
+      border: 1px solid var(--border);
+      color: #e9d5ff;
+      border-radius: 8px;
+      padding: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .copy-btn:hover { background: rgba(217, 70, 239, 0.22); border-color: var(--magenta); }
+    .copy-btn.copied { background: rgba(34, 197, 94, 0.22); border-color: var(--green); color: #86efac; }
+    .tg-note { font-size: 0.78rem; color: var(--soft); margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -357,7 +709,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
         <div class="mark">EC</div>
         <div>
           <h1>EC print — Orders &amp; Logs Dashboard</h1>
-          <div class="sub">Live customer orders, delivery details &amp; server activity log</div>
+          <div class="sub">Live customer orders, Telegram alerts &amp; server activity log</div>
         </div>
       </div>
       <div class="actions">
@@ -375,7 +727,20 @@ const ADMIN_HTML = `<!DOCTYPE html>
       <div class="kpi"><div class="kpi-label">Total Orders</div><div class="kpi-val" id="kpi-orders">0</div></div>
       <div class="kpi"><div class="kpi-label">Pending Orders</div><div class="kpi-val" id="kpi-pending">0</div></div>
       <div class="kpi"><div class="kpi-label">Total Revenue</div><div class="kpi-val" id="kpi-revenue">₹0</div></div>
+      <div class="kpi"><div class="kpi-label">Telegram Recipients</div><div class="kpi-val" id="kpi-tg">0</div></div>
       <div class="kpi"><div class="kpi-label">Log Events</div><div class="kpi-val" id="kpi-logs">0</div></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Telegram Bot Participants (RAM)</h2>
+        <div class="filters">
+          <button class="btn" type="button" onclick="copyAllParticipantIds()">Copy All IDs</button>
+          <button class="btn btn-primary" type="button" onclick="sendTestAlert()">Send Test Alert</button>
+        </div>
+      </div>
+      <div class="tg-status" id="tg-status"></div>
+      <div id="tg-container"></div>
     </section>
 
     <section class="panel">
@@ -407,8 +772,12 @@ const ADMIN_HTML = `<!DOCTYPE html>
 
   <script>
     const STATUSES = ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled'];
+    const COPY_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+    const CHECK_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+
     let allOrders = [];
     let allLogs = [];
+    let tgState = { configured: false, polling: false, source: 'none', participants: [], ramCount: 0, envFallbackCount: 0 };
 
     function esc(str) {
       return String(str ?? '')
@@ -425,17 +794,68 @@ const ADMIN_HTML = `<!DOCTYPE html>
       return d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
     }
 
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (e) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      if (btn) {
+        btn.classList.add('copied');
+        const original = btn.innerHTML;
+        btn.innerHTML = CHECK_ICON;
+        setTimeout(() => {
+          btn.classList.remove('copied');
+          btn.innerHTML = original;
+        }, 1400);
+      }
+    }
+
+    function copyAllParticipantIds() {
+      const ids = (tgState.participants || []).map((p) => p.id).join(',');
+      if (!ids) {
+        alert('No Telegram participant IDs to copy yet.');
+        return;
+      }
+      copyText(ids);
+      alert('Copied participant IDs: ' + ids);
+    }
+
+    async function sendTestAlert() {
+      const res = await fetch('/api/telegram/test', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Failed to send test alert.');
+      } else {
+        alert('Test alert sent to ' + data.sent + ' recipient(s) (source: ' + data.source + ').');
+      }
+      loadAll();
+    }
+
     async function loadAll() {
       try {
-        const [ordersRes, logsRes] = await Promise.all([
+        const [ordersRes, logsRes, tgRes] = await Promise.all([
           fetch('/api/orders'),
-          fetch('/api/logs')
+          fetch('/api/logs'),
+          fetch('/api/telegram/participants')
         ]);
         const ordersData = await ordersRes.json();
         const logsData = await logsRes.json();
+        const tgData = await tgRes.json();
+
         allOrders = Array.isArray(ordersData.orders) ? ordersData.orders : [];
         allLogs = Array.isArray(logsData.logs) ? logsData.logs : [];
+        tgState = tgData || tgState;
+
         renderKpis();
+        renderTelegram();
         renderOrders();
         renderLogs();
       } catch (err) {
@@ -451,7 +871,62 @@ const ADMIN_HTML = `<!DOCTYPE html>
       document.getElementById('kpi-orders').textContent = allOrders.length;
       document.getElementById('kpi-pending').textContent = pending;
       document.getElementById('kpi-revenue').textContent = '₹' + revenue.toLocaleString('en-IN');
+      document.getElementById('kpi-tg').textContent = (tgState.participants || []).length;
       document.getElementById('kpi-logs').textContent = allLogs.length;
+    }
+
+    function renderTelegram() {
+      const statusEl = document.getElementById('tg-status');
+      const container = document.getElementById('tg-container');
+      const tokenBadge = tgState.configured
+        ? '<span class="badge INFO">BOT TOKEN SET</span>'
+        : '<span class="badge ERROR">BOT TOKEN MISSING</span>';
+      const sourceBadge =
+        tgState.source === 'ram'
+          ? '<span class="badge RAM">SOURCE: RAM</span>'
+          : tgState.source === 'env'
+          ? '<span class="badge ENV">SOURCE: ENV SECRET FALLBACK</span>'
+          : '<span class="badge WARN">NO RECIPIENTS</span>';
+
+      statusEl.innerHTML =
+        tokenBadge +
+        sourceBadge +
+        '<span class="muted">RAM participants: ' + Number(tgState.ramCount || 0) +
+        ' • Env fallback IDs: ' + Number(tgState.envFallbackCount || 0) + '</span>';
+
+      const list = tgState.participants || [];
+      if (list.length === 0) {
+        container.innerHTML =
+          '<div class="empty">No participants found in RAM or environment secrets. Ask users to open your Telegram bot and tap <strong>/start</strong>, or set <code>TELEGRAM_CHAT_IDS</code> in your environment secrets.</div>';
+        return;
+      }
+
+      const cards = list.map((p) => {
+        const badge = p.source === 'env'
+          ? '<span class="badge ENV">ENV</span>'
+          : '<span class="badge RAM">RAM</span>';
+        const subLine = p.username
+          ? '<div class="muted">' + esc(p.username) + '</div>'
+          : p.startedAt
+          ? '<div class="muted">Started ' + esc(fmtTime(p.startedAt)) + '</div>'
+          : '<div class="muted">From TELEGRAM_CHAT_IDS</div>';
+        return (
+          '<div class="tg-card">' +
+            '<div>' +
+              '<div><strong>' + esc(p.name) + '</strong> ' + badge + '</div>' +
+              subLine +
+              '<div class="tg-id-row"><span>ID: ' + esc(p.id) + '</span></div>' +
+            '</div>' +
+            '<button class="copy-btn" type="button" title="Copy chat ID" onclick="copyText(\\'' + esc(p.id) + '\\', this)">' +
+              COPY_ICON +
+            '</button>' +
+          '</div>'
+        );
+      }).join('');
+
+      container.innerHTML =
+        '<div class="tg-list">' + cards + '</div>' +
+        '<div class="tg-note">Tip: Copy these IDs into your <code>TELEGRAM_CHAT_IDS</code> environment secret (comma-separated) so alerts keep working even after a server restart.</div>';
     }
 
     function renderOrders() {
@@ -550,4 +1025,5 @@ app.get('/admin', (req, res) => {
 
 app.listen(PORT, '0.0.0.0', () => {
   addLog('INFO', 'SERVER_STARTED', `EC print backend running on http://localhost:${PORT} (Admin: /admin)`);
+  pollTelegramUpdates();
 });
